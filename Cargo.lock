@@ -10464,6 +10464,7 @@ dependencies = [
  "arbitrary",
  "assert_matches",
  "auto_impl",
+ "dashmap",
  "itertools 0.14.0",
  "metrics",
  "pretty_assertions",

@@ -25,6 +25,7 @@ alloy-rlp.workspace = true
 
 # misc
 auto_impl.workspace = true
+dashmap = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
@@ -56,6 +57,7 @@ rand_08.workspace = true
 [features]
 default = ["std", "metrics"]
 std = [
+    "dep:dashmap",
     "dep:rayon",
     "dep:slotmap",
     "alloy-primitives/std",

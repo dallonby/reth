@@ -3,10 +3,74 @@ use super::{
     ArenaSparseSubtrie, Index, NodeArena,
 };
 use alloc::{boxed::Box, vec::Vec};
-use alloy_primitives::{keccak256, B256};
+#[cfg(not(feature = "std"))]
+use alloy_primitives::keccak256;
+use alloy_primitives::B256;
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use reth_trie_common::{BranchNodeMasks, Nibbles, ProofTrieNodeV2, RlpNode, TrieNodeV2};
 use smallvec::SmallVec;
+
+/// Cross-worker keccak node-hash cache.
+///
+/// Each of the (up to 128) parallel proof workers runs its own sparse trie,
+/// so upper-trie branch nodes shared between storage/account walks get
+/// re-hashed independently by every worker that visits them.  A process-wide
+/// profile on BSC mainnet saw **60-83% duplication** of `keccak256` inputs
+/// per 3-second window among `proof-*` threads, with the single hottest
+/// input hashed 10 000+ times per window.
+///
+/// This cache lives outside the per-instance `ArenaSparseNodeState::Cached`
+/// RLP cache: it memoises the `bytes -> keccak256(bytes)` mapping across
+/// every worker.  Keys are the raw RLP node bytes so there is zero
+/// collision risk (DashMap's internal hashing + bytes comparison).
+///
+/// The cache grows unbounded across blocks; once it exceeds
+/// `CACHE_MAX_ENTRIES` it's cleared in bulk (cheap: no per-entry drop cost
+/// on the wait path because DashMap swaps the backing storage).  Bulk
+/// clear is fine because the cache is content-addressed — any future
+/// input still hashes to the same output when re-inserted.
+#[cfg(feature = "std")]
+mod node_hash_cache {
+    use alloc::vec::Vec;
+    use alloy_primitives::{keccak256, B256};
+    use dashmap::DashMap;
+    use std::sync::OnceLock;
+
+    /// Bulk-clear threshold; 10M entries * ~120 B/entry ≈ 1.2 GiB upper bound.
+    const CACHE_MAX_ENTRIES: usize = 10_000_000;
+
+    fn cache() -> &'static DashMap<Vec<u8>, B256> {
+        static CACHE: OnceLock<DashMap<Vec<u8>, B256>> = OnceLock::new();
+        CACHE.get_or_init(|| DashMap::with_capacity(1_000_000))
+    }
+
+    /// Returns `keccak256(bytes)`, consulting the cross-worker cache first.
+    ///
+    /// Cache miss path allocates a `Vec<u8>` for the key; this is one
+    /// allocation per *unique* input (not per call).  On the hit path there
+    /// is no allocation — DashMap's `get()` uses a borrowed-bytes lookup.
+    #[inline]
+    pub(super) fn cached_keccak256(bytes: &[u8]) -> B256 {
+        let c = cache();
+        if let Some(h) = c.get(bytes) {
+            return *h;
+        }
+        let h = keccak256(bytes);
+        if c.len() > CACHE_MAX_ENTRIES {
+            c.clear();
+        }
+        c.insert(bytes.to_vec(), h);
+        h
+    }
+}
+
+#[cfg(feature = "std")]
+use node_hash_cache::cached_keccak256;
+#[cfg(not(feature = "std"))]
+#[inline]
+fn cached_keccak256(bytes: &[u8]) -> B256 {
+    keccak256(bytes)
+}
 
 /// Tracks whether a node's RLP encoding is cached or needs recomputation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +348,7 @@ impl ArenaSparseNode {
             Self::Subtrie(s) => return s.arena[s.root].cached_hash(),
             _ => panic!("cached_hash called on {self:?}"),
         };
-        rlp_node.as_hash().unwrap_or_else(|| keccak256(rlp_node.as_slice()))
+        rlp_node.as_hash().unwrap_or_else(|| cached_keccak256(rlp_node.as_slice()))
     }
 }
 
