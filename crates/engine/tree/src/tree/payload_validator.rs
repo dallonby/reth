@@ -1546,7 +1546,11 @@ where
     /// Note: Use state root task only if prefix sets are empty, otherwise proof generation is
     /// too expensive because it requires walking all paths in every proof.
     const fn plan_state_root_computation(&self) -> StateRootStrategy {
-        if self.config.state_root_fallback() {
+        if self.config.skip_state_root_validation() {
+            // Fastnode mode should not spawn the sparse-trie proof task at all. The later
+            // validation path uses the header state root and skips the mismatch check.
+            StateRootStrategy::Synchronous
+        } else if self.config.state_root_fallback() {
             StateRootStrategy::Synchronous
         } else if self.config.use_state_root_task() {
             StateRootStrategy::StateRootTask
